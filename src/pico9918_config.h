@@ -35,7 +35,7 @@
  *
  *   0-6, 8-14, 16-20, 128-160, 200-204, 252-255
  *
- * Free for future claims: 7 and 15 (both claimed below), 21-127, 161-199, 205-245.
+ * Free for future claims: 7, 15, 21 and 22 (all claimed below), 23-127, 161-199, 205-245.
  *
  * Byte 7 is the last byte below PICO9918_CONFIG_FIRST_SETTABLE, and that one
  * compare on a host config write is all that makes 0-7 a band the host cannot
@@ -83,6 +83,17 @@
  *         one written by another image can read back set: offer, never rely on, what it says */
 #define PICO9918_CAP_V9938 0x01 /**< PICO9918_CONF_VDP_BASE can select the V9938 */
 
+#define PICO9918_MDE1_DISABLED    0 /**< PICO9918_CONF_MDE1_MODE: MODE1 is not wired, so the V9938 answers ports 0 and 1 only */
+#define PICO9918_MDE1_ACTIVE_HIGH 1 /**< PICO9918_CONF_MDE1_MODE: MODE1 is wired, active high, so ports 2 and 3 work */
+
+#define PICO9918_F18A_ALLOW 0 /**< PICO9918_CONF_F18A_MODE: software can unlock the F18A */
+#define PICO9918_F18A_BLOCK 1 /**< PICO9918_CONF_F18A_MODE: only PICO9918_R57_KEY ahead of the unlock opens it, so software sees a TMS9918A */
+
+#define PICO9918_MDE1_COUNT    0x3f /**< PICO9918_CONF_MDE1_PROBE: writes still to come */
+#define PICO9918_MDE1_PASS     0x40 /**< PICO9918_CONF_MDE1_PROBE: every write arrived at the port its data byte named */
+#define PICO9918_MDE1_INVERTED 0x80 /**< PICO9918_CONF_MDE1_PROBE: every write arrived with MODE1 flipped, so it is active low */
+#define PICO9918_MDE1_FAIL     0xC0 /**< PICO9918_CONF_MDE1_PROBE: the writes matched neither polarity, so MODE1 floats or is stuck */
+
 /**
  * \brief PICO9918_CONF_PICO_MODEL values, derived from the board revision
  *
@@ -124,7 +135,10 @@ typedef enum
   PICO9918_CONF_DIAG_PALETTE     = 19,
   PICO9918_CONF_DIAG_ADDRESS     = 20,
 
-  // 21-127: free
+  PICO9918_CONF_MDE1_MODE        = 21, // V9938 base: PICO9918_MDE1_DISABLED / _ACTIVE_HIGH
+  PICO9918_CONF_F18A_MODE        = 22, // PICO9918_F18A_ALLOW / _BLOCK
+
+  // 23-127: free
 
   PICO9918_CONF_PALETTE_IDX_0  = 128,
   PICO9918_CONF_PALETTE_IDX_15 = PICO9918_CONF_PALETTE_IDX_0 + 32, // 16x 2 bytes
@@ -140,7 +154,9 @@ typedef enum
 
   PICO9918_CONF_CAPS = 205, // read only: PICO9918_CAP_* bits, stamped on every load
 
-  // 206-245: free (246-251 only after checking the configurator sentinels)
+  PICO9918_CONF_MDE1_PROBE = 206, // V9938 builds: write N (1-63) to arm; reads PICO9918_MDE1_PASS, _INVERTED or _FAIL once N writes arrived
+
+  // 207-245: free (246-251 only after checking the configurator sentinels)
 
   // commands (configurator writes 1 to trigger)
   PICO9918_CONF_SAVE_FORCED     = 252,
@@ -242,9 +258,11 @@ void pico9918_config_defaults(uint8_t config[PICO9918_CONFIG_BYTES]);
 /**
  * \brief validate a config block just read from host storage, and stamp its identity
  *
- * Resets the block to defaults if it is uninitialised or holds an out-of-range field; then
- * defaults the fields introduced since the stored version. Either way the identity bytes
- * end up describing this build and the command bytes a host persisted are cleared.
+ * Resets the block to defaults if it is uninitialised. Otherwise it defaults each field
+ * introduced since the stored version and each holding a value this build does not define,
+ * keeping the rest, so a block saved by a later firmware loses only what this one cannot
+ * represent. Either way the identity bytes end up describing this build and the command
+ * bytes a host persisted are cleared.
  *
  * A block carrying another model's identity is NOT reset. The byte layout is the same on
  * both, so the identity is corrected and the settings kept - which is what lets a host

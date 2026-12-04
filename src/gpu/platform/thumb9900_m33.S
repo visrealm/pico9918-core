@@ -22,7 +22,7 @@
 // R10 already carries the table base and Thumb-2 widens a branch that will not reach, so a
 // copy needs nothing arranged for it here.
 .macro  GPU_DISPATCH
-        UXTH R3,R3 // Discard any extra - but allow to flow into register space
+        UXTH R3,R3 // Discard any extra
 
         LDRB R0,[R9,#0]
         LSRS R0,#1
@@ -47,17 +47,33 @@
 .endm
 
 #if PICO9918_GPU_PAGED
-// The page table sits just below JMPTBL: per 4KB page, a host base and a mask
+// R12 is the page table: per page, host address minus GPU address
+.equ    PAGE_SHIFT, 8
 .macro  MEMPTR dst, src, t, u
-        UBFX \t,\src,#12,#4
-        ADD  \t,R10,\t,LSL #3
-        LDRD \t,\u,[\t,#-128]
-        AND  \u,\u,\src
-        ADD  \dst,\t,\u
+        LSR  \t,\src,#PAGE_SHIFT
+        LDR  \t,[R12,\t,LSL #2]
+        ADD  \dst,\t,\src
+.endm
+
+.macro  SAVEPC
+        PUSH {R3}
+.endm
+
+.macro  RESTPC
+        POP  {R3}
 .endm
 #else
 .macro  MEMPTR dst, src, t, u
         FLATPTR \dst,\src,\t,\u
+.endm
+
+// R12 is spare, and an IRQ stacks it
+.macro  SAVEPC
+        MOV  R12,R3
+.endm
+
+.macro  RESTPC
+        MOV  R3,R12
 .endm
 #endif
 
@@ -749,24 +765,6 @@ I_DIV_ov:
         ORRS R1,#0x08 // OV
         B    start
 // *********************************************************************************************
-.align 4
-I_LWPI: LDRH R0,[R8,R3]
-        ADDS R3,#2
-        REV16 R0,R0
-        BICS R0,#1 // R0 &= 0xFFFE
-        ADD  R11,R0,R8
-        B    start
-// *********************************************************************************************
-//R0 (LE)
-//89ABCDEF01234567
-//ooo.WWWW00000010
-.align 4
-I_STWP: UBFX R6,R0,#8,#4 // Register number
-        SUB  R4,R11,R8
-        REV16 R4,R4
-        STRH R4,[R11,R6,LSL #1]
-        B    start
-// *********************************************************************************************
 //R0 (LE)
 //89ABCDEF01234567
 //ooo.WWWW00000010
@@ -779,28 +777,7 @@ I_STST: UBFX R6,R0,#8,#4 // Register number
 //89ABCDEF01234567
 //ooo.WWWW00000011
 .align 4
-I_LIMI: ADDS R3,#2    // Skip LIMI's 2nd WORD
-        B    start
-// *********************************************************************************************
-.align 4
-I_BLWP: LDRH R0,[R5,#0] // R5=SRCE
-        REV16 R0,R0
-        BICS R0,#1 // R0 &= 0xFFFE
-        SUB  R2,R11,R8 // WP - base
-        ADD  R0,R0,R8
-        MOV  R11,R0
-
-        REV16 R2,R2
-        STRH R2,[R0,#26] // R13
-
-        REV16 R3,R3
-        STRH R3,[R0,#28] // R14
-
-        STRH R1,[R0,#30] // R15 High Byte = ST
-
-        LDRH R3,[R5,#2]
-        REV16 R3,R3
-        BICS R3,#1 // R3 &= 0xFFFE
+I_SKIPW: ADDS R3,#2    // LWPI and LIMI - skip the immediate WORD
         B    start
 // *********************************************************************************************
 .align 4
@@ -809,11 +786,6 @@ I_RTWP: LDRB R1,[R11,#30] // R15 high byte
         LDRH R3,[R11,#28] // R14..
         REV16 R3,R3
         BICS R3,#1 // R3 &= 0xFFFE
-
-        LDRH R0,[R11,#26] // R13..
-        REV16 R0,R0
-        BICS R0,#1 // R0 &= 0xFFFE
-        ADD  R11,R0,R8
         B    start
 // *********************************************************************************************
 .align 4
@@ -863,7 +835,7 @@ I_TB:  // TB  - Not Implemented
 //0123456789ABCDEF
 //000000ooooTsSSSS
 // *********************************************************************************************
-.macro  SDECODE2A n, p, ptr
+.macro  SDECODE2A n, p, ptr, rbase
 .align 4
 \n: // calculate S & SRCE
         AND  R5,R6,#0x0F // Got S
@@ -874,7 +846,7 @@ I_TB:  // TB  - Not Implemented
 \p: .WORD \p\()_R+1, \p\()_I+1, \p\()_L+1, \p\()_II+1
 .align 4
 \p\()_R:
-        ADD  R5,R11,R5,LSL #1 // SRCE = WP + S;
+        ADD  R5,\rbase,R5,LSL #1 // SRCE = registers + S, or memory + S for a branch
         MOV  PC,R7
 .align 4
 \p\()_L:
@@ -908,7 +880,7 @@ I_TB:  // TB  - Not Implemented
         MOV  PC,R7
 .endm
 
-        SDECODE2A sdecode2a, COM_S2a, MEMPTR
+        SDECODE2A sdecode2a, COM_S2a, MEMPTR, R11
 #if !PICO9918_GPU_PAGED
 #define sdecode2f sdecode2a
 #endif
@@ -1019,7 +991,7 @@ I_JNE:  LSRS R4,R1,#6 // EQ -> Carry
 
 // Sticking this in the middle of the code, so we can get back to "start" from anywhere easily
 
-// void run9900 (unsigned char * memory, unsigned short pc, unsigned short wp, unsigned char * buf);
+// void run9900 (unsigned char * memory, unsigned short pc, unsigned char * registers, unsigned char * buf);
 // R0 =BYTE|INST
 // R1 =ST
 // R2 =SPARE
@@ -1031,7 +1003,8 @@ I_JNE:  LSRS R4,R1,#6 // EQ -> Carry
 // R8 =memory
 // R9 =regx38
 // R10=JMPTBL
-// R11=WP
+// R11=registers
+// R12=page table when paged, otherwise the PC across PIX
 
 // *********************************************************************************************
 .align 4
@@ -1043,18 +1016,24 @@ run9900:
         MOV  R8,R0  // memory
         MOV  R9,R3  // regx38
         MOV  R3,R1  // PC
-        ADD  R11,R2,R0 // WP
+        MOV  R11,R2 // registers
         LDR  R10,JMPTBL_PTR
+#if PICO9918_GPU_PAGED
+        LDR  R12,PAGES_PTR
+#endif
         MOVS R1,#0  // ST=0
         B    start
 .align 4
 JMPTBL_PTR: .WORD JMPTBL
+#if PICO9918_GPU_PAGED
+PAGES_PTR: .WORD pico9918_gpu_pages
+#endif
 // *********************************************************************************************
 .align 4
 dojump: SBFX R0,R0,#8,#8 // Signed word displacement
 dojmp2: ADD  R3,R3,R0,LSL #1 // Special entry point just for JMP
 // *********************************************************************************************
-start:  UXTH R3,R3 // Discard any extra - but allow to flow into register space
+start:  UXTH R3,R3 // Discard any extra
 
         LDRB R0,[R9,#0]
         LSRS R0,#1
@@ -1326,7 +1305,7 @@ I_XOP_BL: // Return to C code function: F18A_PIX for BL mode
 */
 .align 4
 I_XOP_BL:
-        MOV  R12,R3      // Save current PC - R12 is spare, and an IRQ stacks it
+        SAVEPC
 #if PICO9918_GPU_PAGED
         SUB  R3,R9,#0x38
 #else
@@ -1353,7 +1332,7 @@ I_XOP_BL:
 
         REV16 R2,R2
         STRH R2,[R6,#0]
-        MOV  R3,R12      // Restore current PC
+        RESTPC
         B    start
 
 .align 4
@@ -1411,7 +1390,7 @@ I_XOP_BL_NW:
         REV16 R4,R4
         STRH R4,[R6,#0]
 I_XOP_BL_F:
-        MOV  R3,R12      // Restore current PC
+        RESTPC
         B    start
 
 .align 4
@@ -1490,15 +1469,15 @@ I_POP:  LDRH R4,[R11,#30] // Get R15
 #if PICO9918_GPU_PAGED
 .align 4
 .global pico9918_gpu_pages
-pico9918_gpu_pages: .space 128
+pico9918_gpu_pages: .space 4 << (16 - PAGE_SHIFT)
 #endif
 .align 4
 JMPTBL:
         .WORD 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1   // >0000
         .WORD 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1   // >0100
-        .WORD 0     +1, I_LI     +1, 0     +1, I_AI     +1, 0     +1, I_ANDI   +1, 0     +1, I_ORI    +1, 0     +1, I_CI     +1, 0     +1, I_STWP   +1, 0     +1, I_STST   +1, 0     +1, I_LWPI   +1   // >0200
-        .WORD 0     +1, I_LIMI   +1, 0     +1, start    +1, 0     +1, I_IDLE   +1, 0     +1, start    +1, 0     +1, I_RTWP   +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1   // >0300
-        .WORD I_BLWP+1, sdecode2a+1, I_BLWP+1, sdecode2a+1, I_B   +1, sdecode2f+1, I_B   +1, sdecode2f+1, I_X   +1, sdecode2a+1, I_X   +1, sdecode2a+1, I_CLR +1, sdecode2a+1, I_CLR +1, sdecode2a+1   // >0400
+        .WORD 0     +1, I_LI     +1, 0     +1, I_AI     +1, 0     +1, I_ANDI   +1, 0     +1, I_ORI    +1, 0     +1, I_CI     +1, 0     +1, start    +1, 0     +1, I_STST   +1, 0     +1, I_SKIPW  +1   // >0200
+        .WORD 0     +1, I_SKIPW  +1, 0     +1, start    +1, 0     +1, I_IDLE   +1, 0     +1, start    +1, 0     +1, I_RTWP   +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1   // >0300
+        .WORD start +1, sdecode2a+1, start +1, sdecode2a+1, I_B   +1, sdecode2f+1, I_B   +1, sdecode2f+1, I_X   +1, sdecode2a+1, I_X   +1, sdecode2a+1, I_CLR +1, sdecode2a+1, I_CLR +1, sdecode2a+1   // >0400
         .WORD I_NEG +1, sdecode2a+1, I_NEG +1, sdecode2a+1, I_INV +1, sdecode2a+1, I_INV +1, sdecode2a+1, I_INC +1, sdecode2a+1, I_INC +1, sdecode2a+1, I_INCT+1, sdecode2a+1, I_INCT+1, sdecode2a+1   // >0500
         .WORD I_DEC +1, sdecode2a+1, I_DEC +1, sdecode2a+1, I_DECT+1, sdecode2a+1, I_DECT+1, sdecode2a+1, I_BL  +1, sdecode2f+1, I_BL  +1, sdecode2f+1, I_SWPB+1, sdecode2a+1, I_SWPB+1, sdecode2a+1   // >0600
         .WORD I_SETO+1, sdecode2a+1, I_SETO+1, sdecode2a+1, I_ABS +1, sdecode2a+1, I_ABS +1, sdecode2a+1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1, 0     +1, start    +1   // >0700
@@ -1751,5 +1730,5 @@ JMPTBL:
         .WORD I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1   // >FE00
         .WORD I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1, I_SOCB+1, sdecode1d+1   // >FF00
 #if PICO9918_GPU_PAGED
-        SDECODE2A sdecode2f, COM_S2f, FLATPTR
+        SDECODE2A sdecode2f, COM_S2f, FLATPTR, R8
 #endif

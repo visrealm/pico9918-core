@@ -35,14 +35,14 @@
  *
  *   pico9918_vram_value    | the guest's view, so it stops at 0x3FFF
  *   pico9918_gpu_mem_value | the BACKING STATE, not the map a GPU program observes: it
- *                          | reaches GRAM, the palette, the register and status windows
- *                          | and the workspace above 0xFFFF, each byte exactly once,
+ *                          | reaches GRAM, the palette, and the register and status
+ *                          | windows, each byte exactly once,
  *                          | where a running personality mirrors four windows across
  *                          | 4KB and answers 0 in the holes
  *   pico9918_reg_value     | VR0-VR63, and the guest's view of them: on a locked device
  *                          | it decodes three address bits, so reg 30 reads R6. The
  *                          | physical register behind that is TMS_REGISTER, below
- *   pico9918_gpu_reg_value | the GPU's own R0-R15, out of its workspace
+ *   pico9918_gpu_reg_value | the GPU's own R0-R15, out of its register file
  *
  * WRITES that must not behave like the guest were the reason to be here, and the one
  * that mattered has since been published. Every public register write but that one goes
@@ -168,7 +168,6 @@ typedef struct
   uint8_t status[TMS_STATUS_REGISTERS]; // 0xB000
 
   uint8_t gram4[0x5000 - TMS_STATUS_REGISTERS]; // 0xB010-0xFFFF (~20KB)
-  uint8_t wrksp[36];                            // 0x10000 overflow for hidden workspace
 } pico9918_mem_map_t;
 
 #if PICO9918_V9938_BASE
@@ -178,26 +177,34 @@ typedef struct
 #define PICO9918_EXP_RAM 1
 #endif
 #define PICO9918_VRAM_BYTES (0x20000 + PICO9918_EXP_RAM * 0x10000)
+#define PICO9918_GPU_PAGE_BYTES 256
+#define PICO9918_GPU_PAGES (0x10000 / PICO9918_GPU_PAGE_BYTES)
+#define PICO9918_PRAM_ENTRIES 64
+#define PICO9918_DMA_BYTES 32
 
-/* The F18A state, out of guest VRAM. 256-byte aligned by following it, and laid out so
-   each MPU guard owns whole 32-byte subregions:
-     0x00 pram       128  guard 1
-     0x80 dma         32  guard 0
-     0xA0 registers   64
-     0xE0 status      16
-     0xF0 scanline, blanking, then a sink for the GPU's absent pages */
+/* The F18A state, out of guest VRAM. 256-byte aligned by following it. Each piece owns a
+   256-byte slot that is the whole of one GPU page, so the rest of the slot is GPU RAM:
+     0x000 pram       128  GPU 0x5000  guard 1
+     0x100 dma         32  GPU 0x8000  guard 0
+     0x200 registers   64  GPU 0x6000
+     0x300 status      16  GPU 0xB000
+     0x400 scanline, blanking, then the sink for the F18A personality's absent pages  GPU 0x7000 */
 typedef struct
 {
-  uint16_t pram[64];
-  uint8_t dma[32];
+  uint16_t pram[PICO9918_PRAM_ENTRIES];
+  uint8_t pramRam[PICO9918_GPU_PAGE_BYTES - PICO9918_PRAM_ENTRIES * sizeof(uint16_t)];
+  uint8_t dma[PICO9918_DMA_BYTES];
+  uint8_t dmaRam[PICO9918_GPU_PAGE_BYTES - PICO9918_DMA_BYTES];
   uint8_t registers[TMS_REGISTERS];
+  uint8_t registersRam[PICO9918_GPU_PAGE_BYTES - TMS_REGISTERS];
   uint8_t status[TMS_STATUS_REGISTERS];
+  uint8_t statusRam[PICO9918_GPU_PAGE_BYTES - TMS_STATUS_REGISTERS];
   uint8_t scanline;
   uint8_t blanking;
-  uint8_t sink[14];
+  uint8_t sink[PICO9918_GPU_PAGE_BYTES - 2 * sizeof(uint8_t)];
 } pico9918_live_t;
 
-#define PICO9918_GPU_MEM_BYTES (0x10000u + 36u)
+#define PICO9918_GPU_MEM_BYTES 0x10000u
 #endif
 
 /* Whether a GPU pass can be capped, and so whether the library can pace one itself. The
@@ -210,9 +217,14 @@ typedef struct
 #define PICO9918_GPU_BUDGETED 1
 #endif
 
-#define PICO9918_GPU_WORKSPACE 0xFFFEu
-
-#define PICO9918_GPU_RESUMING 2u
+/* R0-R15 as big-endian words. A board is single-instance, so they take scratch RAM there */
+#define PICO9918_GPU_REG_BYTES 32
+#ifdef PICO_BUILD
+extern uint8_t pico9918_gpu_regs[PICO9918_GPU_REG_BYTES];
+#define PICO9918_GPU_REGS(T) (pico9918_gpu_regs)
+#else
+#define PICO9918_GPU_REGS(T) ((T)->gpuRegs)
+#endif
 
 /* Has the F18A been unlocked, and is this a write to the register that decides it? The
    runtime personality gate decides whether the write is honoured. */
@@ -350,7 +362,9 @@ struct pico9918_s
   /* Zero leaves an armed program to whoever else runs it. See pico9918_gpu_set_clock. */
   uint32_t gpuIps;
   uint32_t gpuSlice;
-  uint16_t gpuWp;
+#endif
+#ifndef PICO_BUILD
+  uint8_t gpuRegs[PICO9918_GPU_REG_BYTES];
 #endif
 
   /* palette writes are done in two stages too */
@@ -363,6 +377,9 @@ struct pico9918_s
 
 #if PICO9918_V9938_BASE
   pico9918_v9938_t v9938; /**< the V9938 base's own state */
+#if PICO9918_GPU_BUDGETED
+  uintptr_t gpuDelta[PICO9918_GPU_PAGES]; /**< per 256-byte GPU page, host address minus GPU address */
+#endif
 #endif
 
 #if PICO9918_BUILD_RUNTIME_CHIP
@@ -559,6 +576,9 @@ void pico9918_write_reg_value_impl(PICO9918_INST_ARG uint8_t regSelect, uint8_t 
 #if PICO9918_V9938_BASE
 /** \brief the V9938 answers: it is the base and the F18A is locked */
 #define PICO9918_V9938_ACTIVE(T) ((T)->vdpBase == PICO9918_BASE_V9938 && !PICO9918_UNLOCKED(T))
+/** \brief ports 2 and 3 are the V9938's: MDE1 is wired, so the V9938 answers them */
+#define PICO9918_V9938_PORTS(T) \
+  (PICO9918_V9938_ACTIVE(T) && (T)->config[PICO9918_CONF_MDE1_MODE] == PICO9918_MDE1_ACTIVE_HIGH)
 /** \brief interlace with even/odd pages, R#9 IL and EO both set */
 #define PICO9918_V9938_IL_EO(T)  ((TMS_REGISTER(T, PICO9918_V9938_REG_MODE3) & 0x0C) == 0x0C)
 /** \brief each line shows twice: the F18A's R#0 bit, or IL and EO on the V9938 */
@@ -871,14 +891,29 @@ PICO9918_INLINE_HOT uint8_t pico9918_read_data_no_inc_impl(PICO9918_INST_ONLY_AR
 /* port is (MODE1 << 1) | MODE. Ports 2 and 3 are the V9938's alone; anything else aliases them */
 PICO9918_INLINE_HOT void pico9918_write_port_impl(PICO9918_INST_ARG uint8_t port, uint8_t data)
 {
-  if ((port & 2) && PICO9918_V9938_ACTIVE(tms9918))
+  uint8_t probe = tms9918->config[PICO9918_CONF_MDE1_PROBE];
+
+  if ((port & 2) | probe)
   {
-    if (port & 1)
-      pico9918_v9938_write_indirect(PICO9918_INST data);
-    else
-      pico9918_v9938_write_palette(PICO9918_INST data);
+    if (probe & PICO9918_MDE1_COUNT)
+    {
+      const uint8_t diff = (port ^ data) & 3;
+
+      probe = (probe - 1) | (diff ? PICO9918_MDE1_INVERTED : 0) | (diff != 2 ? PICO9918_MDE1_PASS : 0);
+      tms9918->config[PICO9918_CONF_MDE1_PROBE] = probe;
+      return;
+    }
+    if ((port & 2) && PICO9918_V9938_PORTS(tms9918))
+    {
+      if (port & 1)
+        pico9918_v9938_write_indirect(PICO9918_INST data);
+      else
+        pico9918_v9938_write_palette(PICO9918_INST data);
+      return;
+    }
   }
-  else if (port & 1)
+
+  if (port & 1)
   {
     pico9918_write_addr_impl(PICO9918_INST data);
   }

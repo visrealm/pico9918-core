@@ -230,7 +230,7 @@ static inline TableAddr tmsColorTableAddr(pico9918_t* tms9918)
 
 #if PICO9918_V9938_BASE
   if (PICO9918_V9938_ACTIVE(tms9918))
-    return ((TableAddr)TMS_REGISTER(tms9918, PICO9918_V9938_REG_COLOR_HI) << 14) |
+    return ((TableAddr)(TMS_REGISTER(tms9918, PICO9918_V9938_REG_COLOR_HI) & PICO9918_V9938_R10_COLOR_HI) << 14) |
            ((TableAddr)(TMS_REGISTER(tms9918, TMS_REG_COLOR_TABLE) & mask) << 6);
 #endif
   return (TMS_REGISTER(tms9918, TMS_REG_COLOR_TABLE) & mask) << 6;
@@ -261,7 +261,7 @@ static inline TableAddr tmsSpriteAttrTableAddr(pico9918_t* tms9918)
 {
 #if PICO9918_V9938_BASE
   if (PICO9918_V9938_ACTIVE(tms9918))
-    return ((TableAddr)TMS_REGISTER(tms9918, PICO9918_V9938_REG_SPR_ATTR_HI) << 15) |
+    return ((TableAddr)(TMS_REGISTER(tms9918, PICO9918_V9938_REG_SPR_ATTR_HI) & PICO9918_V9938_R11_SPR_ATTR_HI) << 15) |
            ((TableAddr)TMS_REGISTER(tms9918, TMS_REG_SPRITE_ATTR_TABLE) << 7);
 #endif
   return (TMS_REGISTER(tms9918, TMS_REG_SPRITE_ATTR_TABLE) & 0x7f) << 7;
@@ -3552,9 +3552,14 @@ void __time_critical_func(pico9918_write_reg_value_impl)(PICO9918_INST_ARG uint8
     /* Recomputed on every write, so a redundant unlock is a no-op and anything else locks */
     const bool unlockValue = PICO9918_UNLOCK_VALUE(value);
     const bool unlocked    = unlockValue && tms9918->unlockCount;
+    const bool hasConfig   = PICO9918_HAS(tms9918, PICO9918_FEAT_CONFIG);
+
+    /* TRAP: bitwise, not || and &&, which branch and grow this RAM function by 60 bytes */
+    const bool armed =
+      tms9918->unlockCount | !hasConfig | (tms9918->config[PICO9918_CONF_F18A_MODE] == PICO9918_F18A_ALLOW);
 
     TMS_REGISTER(tms9918, PICO9918_REG_UNLOCK) = value; // through even when locked
-    tms9918->unlockCount                       = unlockValue;
+    tms9918->unlockCount = ((value == PICO9918_R57_KEY) & hasConfig) | (unlockValue & armed);
 
     if (unlocked != tms9918->isUnlocked)
     {

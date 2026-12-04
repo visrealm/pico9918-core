@@ -34,6 +34,8 @@ const pico9918_config_field_t pico9918_config_fields[] = {
   // migrateNewFields compares strictly, so the stamp must be the release that first CLAIMS the byte:
   // an earlier one leaves a unit already on that version unswept, booting on residue.
   {PICO9918_CONF_VDP_BASE, 1, PICO9918_BASE_TMS9918, PICO9918_PENDING_MIRROR_NONE, 0x1300},
+  {PICO9918_CONF_MDE1_MODE, 1, PICO9918_MDE1_DISABLED, PICO9918_PENDING_MIRROR_NONE, 0x2000},
+  {PICO9918_CONF_F18A_MODE, 1, PICO9918_F18A_ALLOW, PICO9918_PENDING_MIRROR_NONE, 0x2000},
 };
 
 const size_t pico9918_config_field_count = sizeof(pico9918_config_fields) / sizeof(pico9918_config_fields[0]);
@@ -84,15 +86,6 @@ static uint8_t configPicoModel(uint8_t hwVersion)
   return hwVersion >= 0x20 ? PICO9918_MODEL_RP2350 : PICO9918_MODEL_RP2040;
 }
 
-static bool configOutOfRange(const uint8_t* config)
-{
-  for (size_t i = 0; i < pico9918_config_field_count; ++i)
-  {
-    if (config[pico9918_config_fields[i].offset] > pico9918_config_fields[i].max) return true;
-  }
-  return false;
-}
-
 void pico9918_config_defaults(uint8_t config[PICO9918_CONFIG_BYTES])
 {
   memset(config, 0, PICO9918_CONFIG_BYTES);
@@ -112,26 +105,31 @@ void pico9918_config_defaults(uint8_t config[PICO9918_CONFIG_BYTES])
 }
 
 
-// apply defaults only for fields introduced after storedVer
-static void migrateNewFields(uint8_t* config, uint16_t storedVer)
+/* defaults each field newer than the block, and each holding a value this build does not define */
+static bool settleFields(uint8_t* config, uint16_t storedVer)
 {
+  bool changed = false;
+
   for (size_t i = 0; i < pico9918_config_field_count; ++i)
   {
-    if (pico9918_config_fields[i].introducedIn > storedVer)
+    const pico9918_config_field_t* f = &pico9918_config_fields[i];
+
+    if (f->introducedIn > storedVer || config[f->offset] > f->max)
     {
-      config[pico9918_config_fields[i].offset] = pico9918_config_fields[i].defaultValue;
+      changed |= config[f->offset] != f->defaultValue;
+      config[f->offset] = f->defaultValue;
     }
   }
+  return changed;
 }
 
-bool pico9918_config_validate(uint8_t config[PICO9918_CONFIG_BYTES], uint8_t hwVersion)
+bool PICO9918_IN_FLASH_FUNC(pico9918_config_validate)(uint8_t config[PICO9918_CONFIG_BYTES], uint8_t hwVersion)
 {
   const uint8_t picoModel = configPicoModel(hwVersion);
   uint16_t storedVer      = configStoredVersion(config);
 
   if (config[PICO9918_CONF_PALETTE_IDX_0] != 0x00 ||
-      (config[PICO9918_CONF_PALETTE_IDX_0 + 2] & 0xf0) != 0xf0 || // not initialised
-      configOutOfRange(config))
+      (config[PICO9918_CONF_PALETTE_IDX_0 + 2] & 0xf0) != 0xf0) // not initialised
   {
     pico9918_config_defaults(config);
 
@@ -142,7 +140,8 @@ bool pico9918_config_validate(uint8_t config[PICO9918_CONFIG_BYTES], uint8_t hwV
   config[PICO9918_CONF_HW_VERSION]    = hwVersion;
   config[PICO9918_CONF_SW_PRERELEASE] = PICO9918_BUILD_SW_PRERELEASE;
 #if PICO9918_V9938_BASE
-  config[PICO9918_CONF_CAPS] = PICO9918_CAP_V9938;
+  config[PICO9918_CONF_CAPS]       = PICO9918_CAP_V9938;
+  config[PICO9918_CONF_MDE1_PROBE] = 0;
 #endif
 
   // the host persists all 256 bytes; clear command bytes read back from storage
@@ -151,9 +150,7 @@ bool pico9918_config_validate(uint8_t config[PICO9918_CONFIG_BYTES], uint8_t hwV
   config[PICO9918_CONF_PENDING_CONFIRM] = 0;
   config[PICO9918_CONF_SAVE_TO_FLASH]   = 0;
 
-  if (storedVer == CONFIG_RUNNING_VERSION) return false;
-
-  migrateNewFields(config, storedVer);
+  if (!settleFields(config, storedVer) && storedVer == CONFIG_RUNNING_VERSION) return false;
 
   config[PICO9918_CONF_SW_VERSION]       = PICO9918_BUILD_SW_VERSION;
   config[PICO9918_CONF_SW_PATCH_VERSION] = PICO9918_BUILD_SW_PATCH;
@@ -171,7 +168,8 @@ void pico9918_config_prepare_save(uint8_t config[PICO9918_CONFIG_BYTES], uint8_t
   config[PICO9918_CONF_SW_PATCH_VERSION] = PICO9918_BUILD_SW_PATCH;
   config[PICO9918_CONF_SW_PRERELEASE]    = PICO9918_BUILD_SW_PRERELEASE;
 #if PICO9918_V9938_BASE
-  config[PICO9918_CONF_CAPS] = PICO9918_CAP_V9938;
+  config[PICO9918_CONF_CAPS]       = PICO9918_CAP_V9938;
+  config[PICO9918_CONF_MDE1_PROBE] = 0;
 #endif
 
   /* a command is a request to the run that made it, never a stored setting */
