@@ -48,7 +48,7 @@
  * CONFIGURATOR MENU-SENTINEL BAND: 246-255
  * -------------------------------------------------------------------------
  * The configurator uses 246-255 as menu-sentinel IDs in the SAME numeric
- * space as these config indices (CONF_MENU_OUTPUT = 246 .. CONF_MENU_EMPTY =
+ * space as these config indices (CONF_MENU_VIDEO = 246 .. CONF_MENU_EMPTY =
  * 255). The overlap at 252-255 is deliberate and already shipping. Do not
  * claim 246-251 for a real config byte without first checking the
  * configurator's sentinel list - a collision there breaks menu dispatch.
@@ -236,9 +236,11 @@ void pico9918_config_defaults(uint8_t config[PICO9918_CONFIG_BYTES]);
 /**
  * \brief validate a config block just read from host storage, and stamp its identity
  *
- * Resets the block to defaults if it is uninitialised or holds an out-of-range field; then
- * defaults the fields introduced since the stored version. Either way the identity bytes
- * end up describing this build and the command bytes a host persisted are cleared.
+ * Resets the block to defaults if it is uninitialised. Otherwise it defaults each field
+ * introduced since the stored version and each holding a value this build does not define,
+ * keeping the rest, so a block saved by a later firmware loses only what this one cannot
+ * represent. Either way the identity bytes end up describing this build and the command
+ * bytes a host persisted are cleared.
  *
  * A block carrying another model's identity is NOT reset. The byte layout is the same on
  * both, so the identity is corrected and the settings kept - which is what lets a host
