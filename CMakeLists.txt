@@ -28,7 +28,7 @@ option(PICO9918_TEXT80_8BPP "80-column text at 8bpp: ECM, palette select and bit
 # both the asset and its render path, so the image costs nothing in flash.
 option(PICO9918_NO_SPLASH "Omit the splash overlay and its image asset" OFF)
 
-set(PICO9918_PRERELEASE "alpha2" CACHE STRING "Pre-release stage and number: alphaN, betaN or rcN, N 1-31. Empty for a final release")
+set(PICO9918_PRERELEASE "alpha3" CACHE STRING "Pre-release stage and number: alphaN, betaN or rcN, N 1-31. Empty for a final release")
 
 # Which chip an instance answers as, chosen per instance at runtime rather than by
 # the library build: a TMS9918, TMS9918A, F18A, PICO9918 or PICO9918 PRO. This is
@@ -72,9 +72,9 @@ if (PICO9918_STEP_CALLBACK)
   set(PICO9918_DEBUG_API ON)
 endif()
 
-# The splash PNG, relative to src/overlay/. The host selects the board-
-# appropriate image; the generator emits the canonical `splash*` symbols either
-# way, so no consuming TU needs a per-board #ifdef.
+# The splash artwork, relative to src/overlay/, which the build stamps with the
+# version. The host selects the board-appropriate image; the generator emits the
+# canonical `splash*` symbols either way, so no consuming TU needs a per-board #ifdef.
 if(NOT DEFINED PICO9918_SPLASH_IMAGE)
   set(PICO9918_SPLASH_IMAGE res/splash.png)
 endif()

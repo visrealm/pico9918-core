@@ -18,9 +18,6 @@
 
 #include <string.h>
 
-/** \brief the address of expansion RAM on a build without it */
-#define V9938_NO_ADDR 0xFFFFFFFFu
-
 /** \brief the bits of R#0-R#23 a V9938 implements */
 static const uint8_t regValueMask[24] = {
   0x7E, 0x7F, 0x7F, 0xFF, 0x3F, 0xFF, 0x3F, 0xFF, /* R#0-R#7 */
@@ -29,8 +26,8 @@ static const uint8_t regValueMask[24] = {
 };
 
 /** TRAP: the TI-99/4A console writes R#2=F0, R#4=F9, R#5=86 and R#6=F8 at power-up; a TMS9918A
-   ignores the high bits, a V9938 puts every table above 0x1C000 */
-static const uint8_t tmsValueMask[7] = {0xFF, 0xFF, 0x0F, 0xFF, 0x07, 0x7F, 0x07};
+   ignores the high bits, a V9938 puts every table above 0x1C000. R#0 loses M4 and M5 */
+static const uint8_t tmsValueMask[7] = {0xF3, 0xFF, 0x0F, 0xFF, 0x07, 0x7F, 0x07};
 
 /** \brief the data book's power-on palette, 0x0GRB at three bits a channel */
 static const uint16_t v9938Palette[16] = {
@@ -48,58 +45,14 @@ static inline uint16_t pramFromGrb(uint16_t grb)
   return (uint16_t)(r | (((g << 4) | b) << 8));
 }
 
-/** \brief the address of the next host access, and expansion RAM under R#45 MXC */
-uint32_t __time_critical_func(pico9918_v9938_cpu_addr)(PICO9918_INST_ONLY_ARG)
-{
-  uint32_t a = tms9918->currentAddress & 0x1FFFF;
-
-  /* G6 and G7 interleave: even bytes in the first 64KB, odd in the second */
-  if ((TMS_REGISTER(tms9918, TMS_REG_0) & 0x0A) == 0x0A) a = ((a << 16) | (a >> 1)) & 0x1FFFF;
-
-  if (TMS_REGISTER(tms9918, PICO9918_V9938_REG_ARG) & PICO9918_V9938_R45_MXC)
-  {
-#if PICO9918_EXP_RAM
-    a = 0x20000 | (a & 0xFFFF);
-#else
-    a = V9938_NO_ADDR;
-#endif
-  }
-  return a;
-}
-
-/** \brief step the host address */
-static inline void advance(PICO9918_INST_ONLY_ARG)
-{
-  const uint32_t a = tms9918->currentAddress;
-
-  /* TRAP: the carry past A13 stays in the counter and never reaches R#14, against the V9938 guide,
-     openMSX and MAME. TI disk DSRs write up to >3FFF and expect their next address set back in
-     bank 0; carrying into R#14 hangs FunnelWeb's FW80 on a real TI-99/4A */
-  if (TMS_REGISTER(tms9918, TMS_REG_0) & 0x0C)
-    tms9918->currentAddress = (a + 1) & 0x1FFFF;
-  else
-    tms9918->currentAddress = (a & 0x1C000) | ((a + 1) & 0x3FFF);
-}
-
-/** \brief a port 0 write: VRAM at the host address, and the read-ahead buffer too */
-void __time_critical_func(pico9918_v9938_write_data)(PICO9918_INST_ARG uint8_t data)
-{
-  tms9918->regWriteStage   = 0;
-  tms9918->readAheadBuffer = data;
-
-  const uint32_t a = pico9918_v9938_cpu_addr(PICO9918_INST_ONLY);
-  if (a != V9938_NO_ADDR) tms9918->vram.bytes[a] = data;
-  advance(PICO9918_INST_ONLY);
-}
-
 /** \brief load the read-ahead buffer from the host address and step it */
 uint8_t __time_critical_func(pico9918_v9938_fetch)(PICO9918_INST_ONLY_ARG)
 {
   tms9918->regWriteStage = 0;
 
-  const uint32_t a         = pico9918_v9938_cpu_addr(PICO9918_INST_ONLY);
-  tms9918->readAheadBuffer = (a != V9938_NO_ADDR) ? tms9918->vram.bytes[a] : 0xFF;
-  advance(PICO9918_INST_ONLY);
+  const uint32_t a         = pico9918_v9938_cpu_addr_impl(PICO9918_INST_ONLY);
+  tms9918->readAheadBuffer = (a != PICO9918_V9938_NO_ADDR) ? tms9918->vram.bytes[a] : 0xFF;
+  pico9918_v9938_advance_impl(PICO9918_INST_ONLY);
   return tms9918->readAheadBuffer;
 }
 
@@ -119,8 +72,22 @@ static PICO9918_NOINLINE void __time_critical_func(setWidth)(PICO9918_INST_ARG u
 /** \brief set register \p reg, written through port 1 or indirectly through port 3 */
 void __time_critical_func(pico9918_v9938_write_reg)(PICO9918_INST_ARG uint8_t reg, uint8_t value)
 {
+  pico9918_v9938_t* const v = &tms9918->v9938;
+
   if (reg == PICO9918_REG_UNLOCK)
   {
+    /* the hybrid key, then the two unlock values; a third and later unlock value is a no-op */
+    if (tms9918->v9938HybridKey && PICO9918_UNLOCK_VALUE(value))
+    {
+      if (tms9918->v9938HybridKey < 3) ++tms9918->v9938HybridKey;
+      tms9918->v9938Hybrid = (tms9918->v9938HybridKey == 3) &&
+                             (!PICO9918_HAS(tms9918, PICO9918_FEAT_CONFIG) ||
+                              tms9918->config[PICO9918_CONF_F18A_MODE] == PICO9918_F18A_ALLOW);
+      return;
+    }
+    tms9918->v9938HybridKey = (value == PICO9918_R57_HYBRID_KEY);
+    tms9918->v9938Hybrid    = 0;
+
     /* the F18A's unlock register, so the F18A unlock still works on the V9938 base */
     pico9918_write_reg_value_impl(PICO9918_INST 0x80 | reg, value);
     return;
@@ -129,16 +96,16 @@ void __time_critical_func(pico9918_v9938_write_reg)(PICO9918_INST_ARG uint8_t re
   /* any other register write breaks an unlock sequence */
   tms9918->unlockCount = 0;
 
-  pico9918_v9938_t* const v = &tms9918->v9938;
-
   /* TRAP: a write only a V9938 program makes switches R#0-R#6 to full width, and a
      TMS9918A mode select switches them back - the TI-99/4A quits to its title screen
-     without resetting the VDP, so the console's junk high bits follow any V9938 program */
-  if (reg == 0 || reg >= 8)
-  {
-    const uint8_t wide = (reg >= 8) | ((value & 0x0C) != 0);
-    if (wide != v->wide) setWidth(PICO9918_INST wide);
-  }
+     without resetting the VDP, so the console's junk high bits follow any V9938 program.
+     Other writes above R#7 prove nothing: ColecoVision software sets R#7 as R#15 */
+  uint8_t wide = v->wide;
+  if (reg == 0)
+    wide = (value & 0x0C) && !(value & 0x81);
+  else if (reg == PICO9918_V9938_REG_CMD || (reg == PICO9918_V9938_REG_VRAM_PAGE && value >= 1 && value <= 7))
+    wide = 1;
+  if (wide != v->wide) setWidth(PICO9918_INST wide);
 
   /* R#32-R#46 are the command engine's */
   if (reg >= 32)
@@ -147,6 +114,13 @@ void __time_critical_func(pico9918_v9938_write_reg)(PICO9918_INST_ARG uint8_t re
     {
       TMS_REGISTER(tms9918, reg) = value;
       pico9918_v9938_cmd_write(PICO9918_INST reg, value);
+    }
+    else if (tms9918->v9938Hybrid && reg >= PICO9918_REG_GPU_PC_MSB && reg <= PICO9918_REG_GPU_CONTROL)
+    {
+      /* the F18A's own handling, through the mask an unlocked device writes under */
+      tms9918->lockedMask = 0x3F;
+      pico9918_write_reg_value_impl(PICO9918_INST 0x80 | reg, value);
+      tms9918->lockedMask = 0x07;
     }
     return;
   }
@@ -239,7 +213,7 @@ uint8_t __time_critical_func(pico9918_v9938_status_peek)(PICO9918_INST_ARG uint8
   {
     /* bits 2 and 3 always read 1 */
     uint8_t s = (uint8_t)(0x0C | v->cmd.status | v->cmd.ce);
-    if (PICO9918_SCANLINE(tms9918) >= pico9918_v_pixels_impl(PICO9918_INST_ONLY)) s |= PICO9918_V9938_S2_VR;
+    if (TMS_STATUS(tms9918, PICO9918_SR_IDENT) & PICO9918_SR1_BLANK) s |= PICO9918_V9938_S2_VR;
     if (v->hrToggle) s |= PICO9918_V9938_S2_HR;
     if (v->field) s |= PICO9918_V9938_S2_EO;
     return s;
@@ -302,6 +276,8 @@ void pico9918_v9938_frame(PICO9918_INST_ONLY_ARG)
 void pico9918_v9938_reset(PICO9918_INST_ONLY_ARG)
 {
   memset(&tms9918->v9938, 0, sizeof(tms9918->v9938));
+  tms9918->v9938HybridKey = 0;
+  tms9918->v9938Hybrid    = 0;
   memset(&TMS_REGISTER(tms9918, 0), 0, 24);
   memset(&TMS_REGISTER(tms9918, 32), 0, 15);
   TMS_REGISTER(tms9918, PICO9918_V9938_REG_BURST + 1) = 0x3B;

@@ -18,6 +18,7 @@
 /* the private instance layout: this TU reaches TMS_REGISTER/TMS_STATUS and the
    struct directly, and the public GPU header does not supply them */
 #include "impl/pico9918_priv.h"
+#include "impl/pico9918_gpu_priv.h"
 #include "pico9918_config.h" /* PICO9918_CONF_* action keys */
 
 #include <string.h> /* memcpy */
@@ -393,6 +394,18 @@ static void gpuDmaWatch(uint8_t* vram, uint32_t addr)
 {
   (void)addr; /* onWriteMask/Match already select the port, so only it arrives */
   if (PICO9918_DMA_PORTS((pico9918_t*)vram)[8]) triggerGpuDma(vram);
+#if PICO9918_V9938_BASE
+  pico9918_t* const inst = (pico9918_t*)vram;
+  if ((inst->v9938Hybrid || PICO9918_UNLOCKED(inst)) && PICO9918_DMA_PORTS(inst)[PICO9918_MAP_V9938_CMD_TRIGGER - 0x8000])
+  {
+#if PICO9918_SINGLE_INSTANCE
+    (void)inst;
+    pico9918_v9938_cmd_gpu();
+#else
+    pico9918_v9938_cmd_gpu(inst);
+#endif
+  }
+#endif
 }
 #endif
 
@@ -468,16 +481,25 @@ static PICO9918_NOINLINE bool volatileHack(PICO9918_INST_ARG uint32_t budget)
 {
   bool running     = false;
   bool outOfBudget = false;
+  uint16_t command = tms9918->gpuCommand;
+  PICO9918_GPU_DMB();
+  if (!tms9918->restart) return false;
   tms9918->restart = 0;
-  if ((tms9918->gpuAddress & 1) == 0) /* Odd addresses crash the RP2040 */
-  {
-    uint16_t lastAddress = tms9918->gpuAddress;
+  PICO9918_GPU_DMB();
 
-#ifdef PICO_BUILD
+  /* a stop that crossed with this start wins. Any other command is caught below */
+  if (tms9918->gpuCommand != command && (tms9918->gpuCommand & PICO9918_GPU_CMD_STOP)) return false;
+
+  uint16_t lastAddress = tms9918->gpuAddress;
+  if ((lastAddress & 1) == 0) /* Odd addresses crash the RP2040 */
+  {
   restart:
-#endif
     TMS_REGISTER(tms9918, PICO9918_REG_GPU_CONTROL) = 1;
     TMS_STATUS(tms9918, PICO9918_SR_GPU) |= 0x80; /* Running */
+    PICO9918_GPU_DMB();
+
+    /* TRAP: a command stops a program by clearing R56, which the store above may just have undone */
+    if (tms9918->gpuCommand != command) goto commanded;
 
 #ifdef PICO_BUILD
 #if PICO_RP2040
@@ -513,11 +535,31 @@ static PICO9918_NOINLINE bool volatileHack(PICO9918_INST_ARG uint32_t budget)
       didFault = 0;
       if (PICO9918_DMA_PORTS(tms9918)[8])
         triggerGpuDma(tms9918->vram.bytes);
+#if PICO9918_V9938_BASE
+      /* TRAP: test the trigger here in RAM - the call is to flash, which a firmware update erases */
+      else if ((tms9918->v9938Hybrid || PICO9918_UNLOCKED(tms9918)) && PICO9918_DMA_PORTS(tms9918)[PICO9918_MAP_V9938_CMD_TRIGGER - 0x8000])
+        pico9918_v9938_cmd_gpu(PICO9918_INST_ONLY);
+#endif
       else if (!pico9918_gpu_palette_guard_off)
         gpuPaletteFault(PICO9918_INST_ONLY);
       goto restart;
     }
 #endif
+
+    /* a command that came during the run, whose PC the store above may have replaced */
+    PICO9918_GPU_DMB();
+    if (tms9918->gpuCommand != command)
+    {
+    commanded:
+      running = false;
+      command = tms9918->gpuCommand;
+      if (command & PICO9918_GPU_CMD_LOAD) tms9918->gpuAddress = pico9918_gpu_entry(PICO9918_INST_ONLY);
+      if (!(command & PICO9918_GPU_CMD_STOP))
+      {
+        lastAddress = tms9918->gpuAddress;
+        goto restart;
+      }
+    }
   }
   if (running) return true;
 
@@ -546,6 +588,9 @@ void pico9918_gpu_init(PICO9918_INST_ONLY_ARG)
 #endif
 #if PICO9918_GPU_PAGED
   gpuFillDelta(PICO9918_INST pico9918_gpu_pages);
+#endif
+#if PICO9918_V9938_BASE && PICO9918_GPU_BUDGETED
+  tms9918->gpuCmdDebt = 0;
 #endif
 }
 
@@ -663,7 +708,11 @@ PICO9918_DLLEXPORT
 uint16_t pico9918_gpu_status(PICO9918_INST_ONLY_ARG)
 {
   /* stored in the cores' low-byte layout, published where STST puts it */
+#if PICO9918_GPU_BUDGETED
   return (uint16_t)(tms9918->gpuStatus << 8);
+#else
+  return 0;
+#endif
 }
 
 /*
@@ -677,15 +726,32 @@ bool pico9918_gpu_step_n(PICO9918_INST_ARG uint32_t instructions)
 {
   bool running = false;
 
+  bool stalled = false;
+#if PICO9918_V9938_BASE && PICO9918_GPU_BUDGETED
+  if (instructions)
+  {
+    const uint32_t paid = pico9918_v9938_cmd_pay(PICO9918_INST instructions);
+    instructions -= paid;
+    stalled = paid && !instructions;
+  }
+#endif
+
   if (tms9918->restart)
   {
-    reportedBack      = false;
-    uint32_t gpuStart = PICO9918_HOST_TIME_US();
-    running           = volatileHack(PICO9918_INST instructions);
-    gpuTimeUs += PICO9918_HOST_TIME_US() - gpuStart;
+    reportedBack = false;
+    if (stalled)
+    {
+      running = true;
+    }
+    else
+    {
+      uint32_t gpuStart = PICO9918_HOST_TIME_US();
+      running           = volatileHack(PICO9918_INST instructions);
+      gpuTimeUs += PICO9918_HOST_TIME_US() - gpuStart;
 
-    /* volatileHack clears it on the way in, so put it back for the next slice */
-    if (running) tms9918->restart = 1;
+      /* volatileHack clears it on the way in, so put it back for the next slice */
+      if (running) tms9918->restart = 1;
+    }
   }
   reportedBack = !running;
 
@@ -733,6 +799,24 @@ bool pico9918_debug_gpu_step_n(PICO9918_INST_ARG uint32_t instructions, pico9918
 
 #endif
 
+#ifdef PICO_BUILD
+/*
+ * TRAP: an idle core 0 waits here, in scratch, because polling flat out from the main banks stalls
+ * core 1's renderer by about 0.5us a line. It has to end on a start: F18A detection reads the
+ * program's result back within a few microseconds.
+ */
+static PICO9918_NOINLINE void PICO9918_SECTION_SCRATCH_Y(gpu_rest) gpuRest(PICO9918_INST_ONLY_ARG)
+{
+#if PICO9918_V9938_BASE
+  if (tms9918->v9938.cmd.op) return;
+#endif
+  for (uint32_t n = 24; n && !tms9918->restart; --n)
+  {
+    busy_wait_at_least_cycles(12);
+  }
+}
+#endif
+
 /*
  * GPU main loop - runs indefinitely, call from a dedicated core/thread.
  */
@@ -740,6 +824,9 @@ void pico9918_gpu_loop(PICO9918_INST_ONLY_ARG)
 {
   while (1)
   {
+#ifdef PICO_BUILD
+    gpuRest(PICO9918_INST_ONLY);
+#endif
     pico9918_gpu_step(PICO9918_INST_ONLY);
   }
 }
@@ -786,7 +873,11 @@ void pico9918_gpu_note_frame(PICO9918_INST_ARG uint32_t lines, float frameRateHz
  */
 void pico9918_gpu_run_slice(PICO9918_INST_ONLY_ARG)
 {
+#if PICO9918_V9938_BASE
+  if (PICO9918_UNLOCKED(tms9918) || tms9918->v9938Hybrid) pico9918_gpu_step_n(PICO9918_INST tms9918->gpuSlice);
+#else
   if (PICO9918_UNLOCKED(tms9918)) pico9918_gpu_step_n(PICO9918_INST tms9918->gpuSlice);
+#endif
 }
 
 #endif

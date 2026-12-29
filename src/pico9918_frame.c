@@ -183,7 +183,28 @@ void pico9918_frame_raise_end_of_frame_int(PICO9918_INST_ONLY_ARG)
     pico9918_diag_config_updated(PICO9918_INST_ONLY);
   }
 
-  pico9918_frame_update_interrupts(PICO9918_INST PICO9918_SR0_INT);
+  uint32_t tempStatus = PICO9918_SR0_INT;
+
+  /* TRAP: an F18A's scan counter reads zero here, so only a device limited like a TMS9918A names a sprite */
+  bool named = TMS_REGISTER(tms9918, PICO9918_REG_MAX_SCAN_SPRITES) == MAX_SCANLINE_SPRITES;
+
+#if PICO9918_V9938_BASE
+  /* M4 or M5 selects sprite mode 2, whose table has another layout */
+  if (PICO9918_V9938_ACTIVE(tms9918) && (TMS_REGISTER(tms9918, TMS_REG_0) & 0x0C)) named = false;
+#endif
+
+  if (named)
+  {
+    const uint8_t* spriteAttr = tms9918->vram.bytes + tmsSpriteAttrTableAddr(tms9918);
+
+    while (*spriteAttr != LAST_SPRITE_YPOS && tempStatus < (PICO9918_SR0_INT | PICO9918_SR0_SPRITE_NUM))
+    {
+      spriteAttr += SPRITE_ATTR_BYTES;
+      ++tempStatus;
+    }
+  }
+
+  pico9918_frame_update_interrupts(PICO9918_INST (uint8_t)tempStatus);
 }
 
 /** \brief see the header. It takes no display line: the body never reads one. */
@@ -424,8 +445,9 @@ bool __time_critical_func(pico9918_frame_scanline)(PICO9918_INST_ARG uint16_t y,
       {
         tms9918->config[PICO9918_CONF_DIAG]             = true;
         tms9918->config[PICO9918_CONF_DIAG_REGISTERS]   = true;
+        tms9918->config[PICO9918_CONF_DIAG_CONFIG]      = true;
         tms9918->config[PICO9918_CONF_DIAG_PERFORMANCE] = true;
-        tms9918->config[PICO9918_CONF_DIAG_PALETTE]     = true;
+        tms9918->config[PICO9918_CONF_DIAG_PALETTE]     = false;
         tms9918->config[PICO9918_CONF_DIAG_ADDRESS]     = true;
       }
     }
@@ -485,10 +507,13 @@ bool __time_critical_func(pico9918_frame_scanline)(PICO9918_INST_ARG uint16_t y,
 #if PICO9918_V9938_BASE
   if (PICO9918_V9938_ACTIVE(tms9918))
   {
+    const uint32_t doubled = (uint32_t)pico9918_v_pixels_impl(PICO9918_INST_ONLY) >> 8;
+
     if ((uint8_t)(TMS_REGISTER(tms9918, PICO9918_REG_HORZ_INT_LINE) -
-                  TMS_REGISTER(tms9918, PICO9918_V9938_REG_VSCROLL)) ==
-        (PICO9918_SCANLINE(tms9918) >> (pico9918_v_pixels_impl(PICO9918_INST_ONLY) > 255)))
-      TMS_STATUS(tms9918, PICO9918_SR_IDENT) |= PICO9918_SR1_HF;
+                  TMS_REGISTER(tms9918, PICO9918_V9938_REG_VSCROLL)) == (y >> doubled))
+    {
+      if (!(y & doubled)) TMS_STATUS(tms9918, PICO9918_SR_IDENT) |= PICO9918_SR1_HF;
+    }
     else if (!(TMS_REGISTER(tms9918, TMS_REG_0) & TMS_R0_INT_SCANLINE))
       TMS_STATUS(tms9918, PICO9918_SR_IDENT) &= (uint8_t)~PICO9918_SR1_HF;
   }
@@ -511,6 +536,12 @@ bool __time_critical_func(pico9918_frame_scanline)(PICO9918_INST_ARG uint16_t y,
 
   PICO9918_BLANKING(tms9918) = 1; // H
 
+  // right border
+#if PICO9918_V9938_BASE
+  PICO9918_FILL32_SET_COUNT(PICO9918_FILL_BORDER, 2 * halfHBorder - leftBorder);
+#endif
+  PICO9918_FILL32_TRIGGER(PICO9918_FILL_BORDER, dPixels + leftBorder + TMS9918_PIXELS_X);
+
   // convert all pixel data from color index to the host pixel format
 #if PICO9918_TEXT80_8BPP
   if (lineBytes != TMS9918_PIXELS_X)
@@ -519,17 +550,11 @@ bool __time_critical_func(pico9918_frame_scanline)(PICO9918_INST_ARG uint16_t y,
 #endif
     PICO9918_EXPAND_INDEXED(dPixels + leftBorder, lineSource, TMS9918_PIXELS_X, pico9918_palette_lut);
 
-  // right border
-#if PICO9918_V9938_BASE
-  PICO9918_FILL32_SET_COUNT(PICO9918_FILL_BORDER, 2 * halfHBorder - leftBorder);
-#endif
-  PICO9918_FILL32_TRIGGER(PICO9918_FILL_BORDER, dPixels + leftBorder + TMS9918_PIXELS_X);
-
   if (tms9918->config[PICO9918_CONF_DIAG] && PICO9918_HAS(tms9918, PICO9918_FEAT_OVERLAY))
   {
     PICO9918_FILL32_WAIT(PICO9918_FILL_BORDER);
-    pico9918_diag_render(PICO9918_INST y + pico9918_v_border_impl(PICO9918_INST_ONLY),
-                         params->vVirtualPixels, pixels);
+    pico9918_diag_render_span(PICO9918_INST y + pico9918_v_border_impl(PICO9918_INST_ONLY),
+                              params->vVirtualPixels, pixels, leftBorder, leftBorder + TMS9918_PIXELS_X);
   }
 
   PICO9918_LINE_NOTE_TIME(y, PICO9918_HOST_TIME_US() - lineStart);

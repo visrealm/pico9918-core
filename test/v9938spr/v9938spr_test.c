@@ -1,6 +1,6 @@
 /**
  * \file
- * \brief pico9918-core - V9938 sprites
+ * \brief pico9918-core - V9938 sprites, and the frame's status flags
  *
  * Copyright (c) 2026 Troy Schrapel
  *
@@ -534,6 +534,105 @@ static void f18aLeftovers(void)
   checkAt("sprite table from R#11's two bits", 10, 40, 5, line(10)[40]);
 }
 
+static void frameEndNumber(void)
+{
+  setup("G1 frame end", G1, 0);
+  for (unsigned n = 0; n < 5; ++n) spr1(n, (uint8_t)(20 * n), 0, 0, 1);
+  spr1(5, 208, 0, 0, 0);
+  pico9918_frame_raise_end_of_frame_int(PICO9918_INST_ONLY);
+  check("number", PICO9918_SR0_INT | 5, status(0));
+
+  setup("G4 frame end", G4, 0);
+  for (unsigned n = 0; n < 5; ++n) spr2(n, (uint8_t)(20 * n), 0, 0, 1);
+  end2(5);
+  pico9918_frame_raise_end_of_frame_int(PICO9918_INST_ONLY);
+  check("number", PICO9918_SR0_INT, status(0));
+}
+
+typedef struct
+{
+  unsigned lines;
+  unsigned first;
+} seen_t;
+
+static seen_t frameFlag(uint8_t s, uint8_t mask)
+{
+  static uint16_t pixels[1024];
+  pico9918_frame_display_t display      = {480, false, 2, 240};
+  const pico9918_frame_geometry_t geom  = pico9918_frame_geometry(PICO9918_INST &display);
+  const pico9918_scanline_params_t scan = {640, display.vVirtualPixels, false, 0};
+  seen_t seen                           = {0, 0};
+
+  for (uint16_t y = 0; y < scan.vVirtualPixels; ++y)
+  {
+    pico9918_frame_scanline(PICO9918_INST y, &scan, pixels);
+    if (y == geom.triggerScanline) pico9918_frame_end_of_scanline(PICO9918_INST_ONLY);
+    if ((status(s) & mask) && seen.lines++ == 0) seen.first = y;
+  }
+  pico9918_frame_porch(PICO9918_INST_ONLY);
+  return seen;
+}
+
+static void frameFlags(void)
+{
+  static const struct
+  {
+    const char* name;
+    uint8_t r9;
+    uint16_t blank;
+    uint8_t border;
+    uint8_t scale;
+  } modes[] = {{"192 lines", 0x00, 48, 24, 1},
+               {"212 lines", 0x80, 28, 14, 1},
+               {"384 lines", 0x0C, 96, 48, 2},
+               {"424 lines", 0x8C, 56, 28, 2}};
+  static const uint8_t rows[] = {1, 20, 127, 128, 150, 190};
+
+  for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m)
+  {
+    setup(modes[m].name, G6 | TMS_R0_INT_SCANLINE, 0);
+    reg(9, modes[m].r9);
+    frameFlag(2, 0);
+    check("VR lines", modes[m].blank, frameFlag(2, 0x40).lines);
+
+    for (unsigned r = 0; r < sizeof(rows); ++r)
+    {
+      reg(19, rows[r]);
+      frameFlag(1, 0);
+      const seen_t fh = frameFlag(1, PICO9918_SR1_HF);
+      check("FH once a frame", 1, fh.lines);
+      check("FH line", modes[m].border + rows[r] * modes[m].scale, fh.first);
+    }
+  }
+  reg(9, 0);
+  reg(19, 0);
+}
+
+static void blankedBitmap(void)
+{
+  static const struct
+  {
+    const char* name;
+    uint8_t r0;
+    uint8_t fill;
+  } modes[] = {{"G5 blanked", G5, 0x12}, {"G6 blanked", G6, 0x66}, {"G7 blanked", G7, 0x96}};
+
+  for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m)
+  {
+    setup(modes[m].name, modes[m].r0, 0);
+    memset(tms9918->vram.bytes, 0xA5, PICO9918_VRAM_BYTES);
+    reg(7, 0x96);
+    reg(1, 0x00);
+    const uint8_t* px = line(20);
+    for (unsigned x = 0; x < 256; ++x)
+    {
+      if (px[x] == modes[m].fill) continue;
+      checkAt("fill", 20, x, modes[m].fill, px[x]);
+      break;
+    }
+  }
+}
+
 int main(void)
 {
   pico9918_init();
@@ -556,7 +655,10 @@ int main(void)
   hiRes();
   graphics3();
   spriteMode1();
+  frameEndNumber();
+  frameFlags();
   f18aLeftovers();
+  blankedBitmap();
 
   if (failures)
   {

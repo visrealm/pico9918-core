@@ -31,6 +31,14 @@ PICO9918_PALETTE_LUT_T __aligned(4) pico9918_palette_lut[256];
 const pico9918_t* pico9918_palette_owner = 0;
 #endif
 
+/* TRAP: here, not beside the instance in pico9918.c. There the compiler sees through them and
+   every access goes back to costing its own literal. */
+#if PICO9918_SINGLE_INSTANCE && PICO9918_BASE_POINTERS
+extern pico9918_t tms9918Inst;
+uint8_t* const pico9918_regs_base = PICO9918_REGISTERS(&tms9918Inst);
+uint8_t* const pico9918_bus_base  = (uint8_t*)&tms9918Inst + offsetof(pico9918_t, currentAddress);
+#endif
+
 /* Word reads over the uint16_t palette, so the two-entry load is not a strict-aliasing
    violation. Both entries are converted from that one load - see
    PICO9918_PIXEL_FROM_RGB12_PAIR, which is the same policy applied to each half. */
@@ -131,9 +139,7 @@ PICO9918_NOINLINE void pico9918_palette_regenerate(PICO9918_INST_ONLY_ARG)
     {
       const uint32_t highPixel      = tmpPal[high];
       PICO9918_PALETTE_LUT_T* dest    = pico9918_palette_lut + (high << 4);
-#if defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
+      PICO9918_NO_UNROLL
       for (int low = 0; low < 16; low += 2)
       {
         const pico9918_aliasing_u32_t* pairSource =

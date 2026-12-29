@@ -26,6 +26,10 @@
 #include "platform/desktop/platform_std.h"
 #endif
 
+#ifndef PICO9918_BASE_POINTERS
+#define PICO9918_BASE_POINTERS 0
+#endif
+
 
 /*
  * PICO9918_INLINE / PICO9918_INLINE_HOT - the library's header-inline linkage.
@@ -94,6 +98,12 @@
 #define PICO9918_ALIGN(n)               __attribute__((aligned(n)))
 #endif
 
+#if defined(__GNUC__)
+#define PICO9918_NO_UNROLL _Pragma("GCC unroll 1")
+#else
+#define PICO9918_NO_UNROLL
+#endif
+
 /*
  * A compile-time assertion a public header can carry. _Static_assert is C11, and MSVC
  * does not provide it in C++ mode, so a header a C++ host includes cannot use the
@@ -109,7 +119,7 @@
  * Host ops header: how a host supplies its own tier-1 ops.
  *
  * A host that owns state a tier-1 op must reach - the PICO9918's PIO read-ahead
- * push needs `nextValue` and the read SM - names its ops header here, and the
+ * push needs the PIO and its state machines - names its ops header here, and the
  * macros expand inside the library TU rather than becoming a call. The firmware
  * passes -DPICO9918_HOST_OPS_HEADER=... from its root CMakeLists.
  *
