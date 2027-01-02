@@ -34,7 +34,7 @@ const pico9918_t* pico9918_palette_owner = 0;
 /* TRAP: here, not beside the instance in pico9918.c. There the compiler sees through them and
    every access goes back to costing its own literal. */
 #if PICO9918_SINGLE_INSTANCE && PICO9918_BASE_POINTERS
-extern pico9918_t tms9918Inst;
+extern pico9918_t __aligned(256) tms9918Inst;
 uint8_t* const pico9918_regs_base = PICO9918_REGISTERS(&tms9918Inst);
 uint8_t* const pico9918_bus_base  = (uint8_t*)&tms9918Inst + offsetof(pico9918_t, currentAddress);
 #endif
@@ -68,16 +68,13 @@ static inline void cachePixelPair(PICO9918_PALETTE_LUT_T* dest, const uint16_t* 
   dest[1]                               = PICO9918_PIXEL_PAIR(packed >> 16);
 }
 
-PICO9918_NOINLINE void pico9918_palette_regenerate(PICO9918_INST_ONLY_ARG)
+PICO9918_NOINLINE void pico9918_palette_regenerate(PICO9918_INST_ARG bool packedNibbles)
 {
+  const bool pixelsDoubled = !packedNibbles;
 #if PICO9918_V9938_BASE
-  const pico9918_mode_t mode = pico9918_display_mode(PICO9918_INST_ONLY);
-  const bool pixelsDoubled   = mode != TMS_MODE_V9938_G5 && mode != TMS_MODE_V9938_G6 &&
-                             (mode != TMS_MODE_TEXT80 || pico9918_line_bytes(PICO9918_INST_ONLY) != TMS9918_PIXELS_X);
-  const uint8_t layout = (mode == TMS_MODE_V9938_G7) ? 3 : (uint8_t)(pixelsDoubled + 1);
+  const uint8_t layout =
+    (pico9918_display_mode(PICO9918_INST_ONLY) == TMS_MODE_V9938_G7) ? 3 : (uint8_t)(pixelsDoubled + 1);
 #else
-  const bool pixelsDoubled = pico9918_display_mode(PICO9918_INST_ONLY) != TMS_MODE_TEXT80 ||
-                             pico9918_line_bytes(PICO9918_INST_ONLY) != TMS9918_PIXELS_X;
 #define layout ((uint8_t)(pixelsDoubled + 1))
 #endif
   const uint16_t* source   = PICO9918_PRAM(tms9918);
